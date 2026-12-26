@@ -41,6 +41,10 @@ def mxfp8_fake_quant(x: Tensor, block: int = 32) -> Tensor:
     """
     if x.shape[-1] % block:
         raise ValueError(f"last dim {x.shape[-1]} is not a multiple of {block}")
+    if x.device.type == "npu":
+        from rl_engine.models.deepseek_v41.ascend import round_mxfp8
+
+        return round_mxfp8(x, block)
     shape = x.shape
     xf = x.float().reshape(*shape[:-1], shape[-1] // block, block)
     amax = xf.abs().amax(-1).clamp(min=1e-4)
@@ -59,7 +63,8 @@ class Bf16Linear:
         self.act_quant = act_quant
         if weight.ndim != 2 or weight.dtype != torch.bfloat16:
             raise TypeError(f"weight must be BF16 [N, K], got {weight.dtype} {tuple(weight.shape)}")
-        self._dg, self.capability = require_deepgemm(weight.device)
+        if weight.device.type != "npu":
+            self._dg, self.capability = require_deepgemm(weight.device)
         self.weight = weight.contiguous()
 
     @classmethod
@@ -91,6 +96,10 @@ class Bf16Linear:
         x = self._check_rows(x, self.in_features, "x")
         if self.act_quant:
             x = mxfp8_fake_quant(x)
+        if x.device.type == "npu":
+            if out_dtype == torch.float32:
+                return torch.nn.functional.linear(x.float(), self.weight.float())
+            return torch.nn.functional.linear(x, self.weight).to(out_dtype)
         y = torch.empty(x.shape[0], self.out_features, dtype=out_dtype, device=x.device)
         if x.shape[0]:
             self._dg.bf16_gemm_nt(x, self.weight, y)
@@ -101,6 +110,8 @@ class Bf16Linear:
     def backward_dx(self, dy: Tensor) -> Tensor:
         """``dy`` BF16 ``[M, N]`` -> ``dX`` BF16 ``[M, K]`` (``dy @ W``, DeepGEMM NN)."""
         dy = self._check_rows(dy, self.out_features, "dy")
+        if dy.device.type == "npu":
+            return dy @ self.weight
         dx = torch.empty(dy.shape[0], self.in_features, dtype=torch.bfloat16, device=dy.device)
         if dy.shape[0]:
             self._dg.bf16_gemm_nn(dy, self.weight, dx)

@@ -29,7 +29,6 @@ import importlib
 import torch
 from torch import Tensor
 
-from rl_engine.kernels.ops.cuda.attention.dsa_backward import sparse_attention_backward
 from rl_engine.models.deepseek_v4.attention_backward import _norm_rope_bwd
 
 
@@ -85,6 +84,11 @@ def attention_backward(attn, hidden: Tensor, batch, saved: dict, dy: Tensor):
         rope_sign=1,
         out_heads=padded,
     )
+
+    if out.device.type == "npu":
+        from .ascend import sparse_attention_backward
+    else:
+        from rl_engine.kernels.ops.cuda.attention.dsa_backward import sparse_attention_backward
 
     d_qpad, d_ws = sparse_attention_backward(
         saved["q_pad"],

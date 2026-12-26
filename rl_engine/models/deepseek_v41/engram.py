@@ -158,12 +158,17 @@ def engram_forward(
 ) -> Tensor:
     """Streams BF16 ``[T, 4, H]`` after this layer's Engram (``hashes`` ``[T, L, cols]``, or
     the looked-up ``rows`` of :func:`lookup_rows`: a CUDA graph cannot read host tables)."""
-    from rl_engine.kernels.ops.cuda.engram import engram_gate_cuda
 
     if rows is None:
         assert hashes is not None
         rows = lookup_rows(w, hashes[:, w.hash_index], streams.device)
     kv = w.wkv(rows).float()  # BF16 wkv output, as DeepSeek's Linear
+    if streams.device.type == "npu":
+        from .ascend import engram_gate
+
+        return engram_gate(streams, kv, w.q_weight, w.k_weight, mask, eps)
+    from rl_engine.kernels.ops.cuda.engram import engram_gate_cuda
+
     return engram_gate_cuda(streams, kv, w.q_weight, w.k_weight, mask, eps)[0]
 
 
@@ -172,7 +177,10 @@ def engram_forward_train(
 ) -> Tensor:
     """:func:`engram_forward` under autograd (same bytes): dX of the streams only (tables,
     ``wkv``, ``q`` and ``k`` are frozen)."""
-    from rl_engine.kernels.ops.cuda.engram import engram_gate
+    if streams.device.type == "npu":
+        from .ascend import engram_gate
+    else:
+        from rl_engine.kernels.ops.cuda.engram import engram_gate
 
     with torch.no_grad():
         rows = lookup_rows(w, hashes[:, w.hash_index], streams.device)

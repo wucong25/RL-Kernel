@@ -27,8 +27,6 @@ from dataclasses import dataclass, field
 import torch
 from torch import Tensor
 
-from rl_engine.kernels.ops.cuda.mhc import mhc_post_cuda
-from rl_engine.kernels.ops.cuda.mhc.dsv41_mhc import hc_collapse_cuda, mhc_pre_delayed_cuda
 from rl_engine.models.deepseek_v4.model import MhcParams
 from rl_engine.models.deepseek_v4.moe import Dsv4MoE
 from rl_engine.models.deepseek_v41.attention import (
@@ -70,19 +68,25 @@ class Dsv41DecoderLayer:
             streams = engram_forward(
                 self.engram, streams, hashes, engram_mask, self.eps, rows=engram_rows
             )
+        if streams.device.type == "npu":
+            from .ascend import mhc_post, mhc_pre_delayed
+        else:
+            from rl_engine.kernels.ops.cuda.mhc import mhc_post_cuda as mhc_post
+            from rl_engine.kernels.ops.cuda.mhc.dsv41_mhc import (
+                mhc_pre_delayed_cuda as mhc_pre_delayed,
+            )
+
         p = self.hc_attn
-        x, post, comb, attn_pre = mhc_pre_delayed_cuda(
+        x, post, comb, attn_pre = mhc_pre_delayed(
             streams, p.fn, p.scale, p.base, pre, p.norm, self.eps
         )[:4]
-        streams = mhc_post_cuda(
-            self.attn.forward_batch(x, batch, caches, shared), streams, post, comb
-        )
+        streams = mhc_post(self.attn.forward_batch(x, batch, caches, shared), streams, post, comb)
         p = self.hc_ffn
-        x, post, comb, ffn_pre = mhc_pre_delayed_cuda(
+        x, post, comb, ffn_pre = mhc_pre_delayed(
             streams, p.fn, p.scale, p.base, attn_pre, p.norm, self.eps
         )[:4]
         y = self.moe.forward(x, None, None)
-        return mhc_post_cuda(y, streams, post, comb), ffn_pre
+        return mhc_post(y, streams, post, comb), ffn_pre
 
     def forward_train(
         self,
@@ -98,8 +102,11 @@ class Dsv41DecoderLayer:
         """:meth:`forward_batch` under autograd (same bytes): ``(streams, pre, handle)``;
         ``handle`` is the KV group's (a KV source) or an empty tensor, ``group_in`` the
         source's handle for the other layers of its group."""
-        from rl_engine.kernels.ops.cuda.mhc import mhc_post
-        from rl_engine.kernels.ops.cuda.mhc.dsv41_mhc import mhc_pre_delayed
+        if streams.device.type == "npu":
+            from .ascend import mhc_post, mhc_pre_delayed
+        else:
+            from rl_engine.kernels.ops.cuda.mhc import mhc_post
+            from rl_engine.kernels.ops.cuda.mhc.dsv41_mhc import mhc_pre_delayed
         from rl_engine.models.deepseek_v41.attention_backward import attention_train
         from rl_engine.models.deepseek_v41.engram import engram_forward_train
 
@@ -211,13 +218,20 @@ class Dsv41Model:
             if return_streams:
                 per_layer.append(streams)
         assert pre is not None
-        out = hc_collapse_cuda(streams, pre, self.norm, self.config.rms_norm_eps)
+        if streams.device.type == "npu":
+            from .ascend import hc_collapse
+        else:
+            from rl_engine.kernels.ops.cuda.mhc.dsv41_mhc import hc_collapse_cuda as hc_collapse
+        out = hc_collapse(streams, pre, self.norm, self.config.rms_norm_eps)
         return (out, per_layer) if return_streams else out
 
     def selected_logprob(self, hidden: Tensor, targets: Tensor, temperature: float = 1.0):
         """``(logp, lse)`` FP32 ``[T]`` of ``targets`` under ``softmax(head(hidden) / T)``
         (DSv4's logprob kernel, ``dsv4-logprob-v1``); differentiable in ``hidden``."""
-        from rl_engine.kernels.ops.cuda.logprob_dsv4 import selected_logprob
+        if hidden.device.type == "npu":
+            from .ascend import selected_logprob
+        else:
+            from rl_engine.kernels.ops.cuda.logprob_dsv4 import selected_logprob
 
         if self.head is None:
             raise RuntimeError("the model was loaded without its LM head (load_head=False)")
@@ -254,7 +268,10 @@ class Dsv41Model:
         keeps each layer's input streams and carried pre and reruns the layer in the
         backward. Same forward bytes, same gradients (up to the attention backward's atomics).
         """
-        from rl_engine.kernels.ops.cuda.mhc.dsv41_mhc import hc_collapse
+        if input_ids.device.type == "npu":
+            from .ascend import hc_collapse
+        else:
+            from rl_engine.kernels.ops.cuda.mhc.dsv41_mhc import hc_collapse
 
         input_ids = input_ids.long()
         hashes = self.engram_hashes(engram_windows)

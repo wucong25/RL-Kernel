@@ -264,12 +264,15 @@ class Dsv41Attention:
     def __init__(
         self, config: Dsv41AttentionConfig, weights: Dsv41AttentionWeights, cos_sin: Tensor
     ):
-        from rl_engine.backends.cuda.norm.rmsnorm import rmsnorm_cuda
+        if cos_sin.device.type == "npu":
+            from .ascend import _norm as rmsnorm
+        else:
+            from rl_engine.backends.cuda.norm.rmsnorm import rmsnorm_cuda as rmsnorm
 
         self.c, self.w = config, weights
         self.cos_sin = cos_sin.float().contiguous()
         self.scale = config.head_dim**-0.5
-        self._rmsnorm = rmsnorm_cuda
+        self._rmsnorm = rmsnorm
         self._zero_ape: Tensor | None = None
 
     def forward_batch(
@@ -345,7 +348,11 @@ class Dsv41Attention:
                 layout, req, positions, batch.seq_lens - batch.gather_lens, c.window, ratio,
                 top_k, topk, compressed=compressed,
             )  # fmt: skip
-        out, lse = core.sparse_attention(q_pad, ws, idx, lens, w.attn_sink, self.scale)
+        if q_pad.device.type == "npu":
+            from .ascend import sparse_attention
+        else:
+            sparse_attention = core.sparse_attention
+        out, lse = sparse_attention(q_pad, ws, idx, lens, w.attn_sink, self.scale)
         if saved is not None:
             saved.update(q_pad=q_pad, ws=ws, idx=idx, lens=lens, out=out, lse=lse)
         return w.o_proj(

@@ -23,12 +23,20 @@ class Bf16SharedExpert:
     backward = "bf16"
 
     def __init__(self, fc1: Bf16Linear, fc2: Bf16Linear, swiglu_limit: float = SWIGLU_LIMIT):
-        from rl_engine.kernels.ops.cuda.activation import silu_and_mul_clamp as swiglu
-
         self.fc1, self.fc2 = fc1, fc2
         self.swiglu_limit = float(swiglu_limit)
-        self._swiglu = swiglu
-        swiglu._extension()  # fail closed
+        if fc1.weight.device.type == "npu":
+            from rl_engine.kernels.ops.pytorch.activation.silu_and_mul_clamp import (
+                silu_and_mul_clamp_backward,
+            )
+
+            self._backward = silu_and_mul_clamp_backward
+        else:
+            from rl_engine.kernels.ops.cuda.activation import silu_and_mul_clamp as swiglu
+
+            swiglu._extension()
+            self._swiglu = swiglu
+            self._backward = swiglu.silu_and_mul_clamp_backward_cuda
 
     def forward(self, x: Tensor, _weights: Any = None) -> tuple[Tensor, dict]:
         z = self.fc1(x.contiguous())
@@ -36,7 +44,16 @@ class Bf16SharedExpert:
             return torch.empty(0, self.fc2.out_features, device=x.device, dtype=torch.bfloat16), {
                 "z": z
             }
-        _, _, h = self._swiglu.silu_and_mul_clamp_quant_cuda(z, self.swiglu_limit, return_h=True)
+        if z.device.type == "npu":
+            from rl_engine.kernels.ops.pytorch.activation.silu_and_mul_clamp import (
+                silu_and_mul_clamp,
+            )
+
+            h = silu_and_mul_clamp(z, self.swiglu_limit)
+        else:
+            _, _, h = self._swiglu.silu_and_mul_clamp_quant_cuda(
+                z, self.swiglu_limit, return_h=True
+            )
         return self.fc2(h), {"z": z}
 
     def backward_dx(self, dy: Tensor, saved: dict) -> Tensor:
@@ -44,5 +61,5 @@ class Bf16SharedExpert:
         if not dy.shape[0]:
             return torch.empty(0, self.fc1.in_features, device=dy.device, dtype=torch.float32)
         dh = self.fc2.backward_dx(dy)
-        dz = self._swiglu.silu_and_mul_clamp_backward_cuda(dh, saved["z"], self.swiglu_limit)
+        dz = self._backward(dh, saved["z"], self.swiglu_limit)
         return self.fc1.backward_dx(dz).float()
